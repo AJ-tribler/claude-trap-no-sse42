@@ -1,4 +1,4 @@
-# claude-trap
+# claude-trap-no-sse42
 
 Runs the current native Claude Code (2.1.113+, built with Bun) on Windows PCs whose CPU has no SSE4.2/POPCNT,
 e.g. Core 2 / Penryn, Harpertown Xeons. Works for the terminal and for the Code -> Local tab in the Claude desktop app.
