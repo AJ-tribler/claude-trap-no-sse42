@@ -6,8 +6,8 @@
 // - Emulates the few missing instructions when they fault (#UD -> STATUS_ILLEGAL_INSTRUCTION):
 //   POPCNT, PCMPESTRI/ESTRM/ISTRI/ISTRM, PCMPGTQ, CRC32. Everything else runs at full native speed.
 // - Hot POPCNT reg,reg sites are rewritten in memory into a jump to a native SWAR trampoline.
-// Usage: rename the original claude.exe to claude-real.exe and put this program next to it as claude.exe,
-// or point CLAUDE_TRAP_REAL at the real binary. All arguments, stdin/stdout/stderr and the exit code pass through.
+// Usage: desktop app: install.ps1 (starts this through Image File Execution Options, claude.exe stays untouched).
+// Terminal: point CLAUDE_TRAP_REAL at the real binary. All arguments, stdin/stdout/stderr and the exit code pass through.
 // Build: build.cmd (uses the C# compiler that ships with Windows / .NET Framework 4.x).
 using System;
 using System.Collections.Generic;
@@ -100,6 +100,14 @@ static class Trap
         else while (i < cl.Length && cl[i] != ' ' && cl[i] != '\t') i++;
         return cl.Substring(i).TrimStart(' ', '\t');
     }
+    // Cuts the first (possibly quoted) token off a command line and returns it without quotes.
+    static string TakeToken(ref string s)
+    {
+        string t; int i;
+        if (s.StartsWith("\"")) { i = s.IndexOf('"', 1); if (i < 0) i = s.Length; t = s.Substring(1, i - 1); i = Math.Min(i + 1, s.Length); }
+        else { i = s.IndexOfAny(new[] { ' ', '\t' }); if (i < 0) i = s.Length; t = s.Substring(0, i); }
+        s = s.Substring(i).TrimStart(' ', '\t'); return t;
+    }
     static string Q(string s) { return s.IndexOf(' ') >= 0 || s.Length == 0 ? "\"" + s + "\"" : s; }
 
     // locate Bun's SSE4.2 check in the PE file (cached)
@@ -140,17 +148,22 @@ static class Trap
         }
         if (strRva < 0) { Log("check: string not found (maybe no check in this build)"); Save(cacheDir, cache, key, 0, 0); return false; }
 
-        long[] text = null; foreach (var s in secs) if ((s[4] & 0x20000000) != 0) { text = s; break; } // IMAGE_SCN_MEM_EXECUTE
-        if (text == null) return false;
-        int t0 = (int)text[2], t1 = (int)(text[2] + text[3]);
-        long d = text[0] - text[2];
+        // All executable sections: since Claude Code 2.1.336 the code is split into several .text sections
+        // (plus .buncode), and the check, its call and the error function need not be in the first one.
+        var texts = new List<long[]>(); foreach (var s in secs) if ((s[4] & 0x20000000) != 0 && s[3] > 0) texts.Add(s); // IMAGE_SCN_MEM_EXECUTE
+        if (texts.Count == 0) { Log("check: no executable section"); return false; }
 
-        long xref = -1;
-        for (int i = t0; i < t1 - 7 && xref < 0; i++)
-            if ((b[i] == 0x48 || b[i] == 0x4C) && b[i + 1] == 0x8D && (b[i + 2] & 0xC7) == 0x05 && i + d + 7 + BitConverter.ToInt32(b, i + 3) == strRva) xref = i;
-        if (xref < 0) { Log("check: xref not found"); return false; }
+        long xrefRva = -1;
+        foreach (var s in texts)
+        {
+            int t0 = (int)s[2], t1 = (int)(s[2] + s[3]); long d = s[0] - s[2];
+            for (int i = t0; i < t1 - 7 && xrefRva < 0; i++)
+                if ((b[i] == 0x48 || b[i] == 0x4C) && b[i + 1] == 0x8D && (b[i + 2] & 0xC7) == 0x05 && i + d + 7 + BitConverter.ToInt32(b, i + 3) == strRva) xrefRva = i + d;
+            if (xrefRva >= 0) break;
+        }
+        if (xrefRva < 0) { Log("check: xref not found (" + texts.Count + " code sections)"); return false; }
         // Function start from the exception directory (.pdata RUNTIME_FUNCTION entries).
-        long xrefRva = xref + d, fnRva = -1;
+        long fnRva = -1;
         int dd = pe + 24 + 112 + 3 * 8; // optional header (PE32+) data directory #3
         long pRva = BitConverter.ToUInt32(b, dd), pSize = BitConverter.ToUInt32(b, dd + 4), pOff = r2f(pRva);
         for (long e = 0; pOff >= 0 && e + 12 <= pSize; e += 12)
@@ -160,13 +173,23 @@ static class Trap
         }
         if (fnRva < 0) { Log("check: function start not found"); return false; }
         long callRva = -1;
-        for (int i = t0; i < t1 - 5 && callRva < 0; i++)
-            if (b[i] == 0xE8 && i + d + 5 + BitConverter.ToInt32(b, i + 1) == fnRva) callRva = i + d;
-        if (callRva < 0) { Log("check: call to error fn not found"); return false; }
-        for (int i = t0; i < t1 - 6; i++)
+        foreach (var s in texts)
         {
-            if (b[i] == 0x0F && b[i + 1] == 0x84 && i + d + 6 + BitConverter.ToInt32(b, i + 2) == callRva) { jrva = i + d; jlen = 6; break; }
-            if (b[i] == 0x74 && i + d + 2 + (sbyte)b[i + 1] == callRva && i + 2 + 0x80 > (callRva - d)) { jrva = i + d; jlen = 2; break; }
+            int t0 = (int)s[2], t1 = (int)(s[2] + s[3]); long d = s[0] - s[2];
+            for (int i = t0; i < t1 - 5 && callRva < 0; i++)
+                if (b[i] == 0xE8 && i + d + 5 + BitConverter.ToInt32(b, i + 1) == fnRva) callRva = i + d;
+            if (callRva >= 0) break;
+        }
+        if (callRva < 0) { Log("check: call to error fn not found"); return false; }
+        foreach (var s in texts)
+        {
+            int t0 = (int)s[2], t1 = (int)(s[2] + s[3]); long d = s[0] - s[2];
+            for (int i = t0; i < t1 - 6; i++)
+            {
+                if (b[i] == 0x0F && b[i + 1] == 0x84 && i + d + 6 + BitConverter.ToInt32(b, i + 2) == callRva) { jrva = i + d; jlen = 6; break; }
+                if (b[i] == 0x74 && i + d + 2 + (sbyte)b[i + 1] == callRva) { jrva = i + d; jlen = 2; break; }
+            }
+            if (jrva != 0) break;
         }
         if (jrva == 0) { Log("check: jz to error block not found"); return false; }
         Log(string.Format("check: string rva {0:X}, error fn {1:X}, call {2:X}, jz {3:X} len {4}", strRva, fnRva, callRva, jrva, jlen));
@@ -638,10 +661,15 @@ static class Trap
         if (!File.Exists(ini)) ini = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "claude-trap", "claude-trap.ini");
         string realName = Setting("CLAUDE_TRAP_REAL", "real", "claude-real.exe", ini);
         string real = Path.IsPathRooted(realName) ? realName : Path.Combine(dir, realName);
+        string rest = RawArgs();
+        // Started by Windows through Image File Execution Options ("Debugger" value, see ifeo-sync.ps1):
+        //   claude-trap.exe --trap-ifeo "<full path of the untouched claude.exe>" <original arguments>
+        // Our own CreateProcess below uses DEBUG_ONLY_THIS_PROCESS, for which Windows skips the Debugger value, so no loop.
+        if (rest.StartsWith("--trap-ifeo ")) { rest = rest.Substring(12).TrimStart(' '); real = TakeToken(ref rest); }
         bool verbose = Setting("CLAUDE_TRAP_VERBOSE", "verbose", "0", ini) == "1";
         rewrite = Setting("CLAUDE_TRAP_REWRITE", "rewrite", "1", ini) != "0";
 
-        string cmd = Q(real); string rest = RawArgs(); if (rest.Length > 0) cmd += " " + rest;
+        string cmd = Q(real); if (rest.Length > 0) cmd += " " + rest;
         Log("START " + cmd);
         if (!File.Exists(real)) { Log("ERROR real exe missing: " + real); Console.Error.WriteLine("claude-trap: missing " + real); return 127; }
 

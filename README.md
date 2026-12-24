@@ -5,6 +5,10 @@ e.g. Core 2 / Penryn, Harpertown Xeons. Works for the terminal and for the Code 
 
 Unofficial, not affiliated with Anthropic. Use at your own risk.
 
+**Used this before December 2026?** Claude Code 2.1.336 and newer need the current source, and in the desktop app
+replacing `claude.exe` no longer works because the app puts the original back. Pull this repo again and run
+`install.ps1` (desktop app) or `build.cmd` (terminal only). The installer cleans up after the old scripts.
+
 Without it you get:
 
     error: this CPU is missing SSE4.2 support, which Bun requires.
@@ -32,44 +36,52 @@ claude-trap.exe starts the real claude.exe as a debugger and:
 - catches illegal instruction faults and emulates POPCNT, PCMPESTRI/PCMPESTRM/PCMPISTRI/PCMPISTRM, PCMPGTQ and CRC32.
 - patches hot POPCNT reg,reg sites to jump to a small native popcount routine, so they stop faulting.
 
+In the desktop app, Windows itself starts claude-trap in place of the app's copy of Claude Code, through
+[Image File Execution Options](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/xperf/image-file-execution-options)
+entries limited to the full paths of those files. The files stay original.
+
 The JIT and things like BoringSSL check CPUID themselves, so only ahead-of-time compiled code needs this.
 
 ## Requirements
 
 - Windows 10/11 x64. .NET Framework 4.x is part of Windows, build.cmd uses its csc.exe.
 - Git for Windows (Claude Code on Windows needs git-bash).
-- For the desktop app: open the Code tab once before patching, even if it shows the SSE4.2 error.
-  That is when the app downloads its own copy of Claude Code, which is what gets patched.
+- For the desktop app: open the Code tab once before installing, even if it shows the SSE4.2 error.
+  That is when the app downloads its own copy of Claude Code.
 
-Tested only on Penryn (Xeon E5450), Windows 10 19044, Claude Code 2.1.326 and 2.1.328.
+- For the desktop app: administrator rights, once, during installation.
+
+Tested only on Penryn (Xeon E5450), Windows 10 19044, Claude Code 2.1.328, 2.1.354 and 2.1.358.
 
 ## Install
 
-Build:
-
-    build.cmd
-
-There are no prebuilt binaries here on purpose, build it yourself.
+There are no prebuilt binaries here on purpose, everything is built on your PC from the source.
 
 ### Desktop app
 
-    powershell -ExecutionPolicy Bypass -File patch-claude-app.ps1
+As your normal user (Windows asks for administrator rights once):
 
-Renames the app's `claude-code\<version>\<hash>\claude.exe` to `claude-real.exe` and puts claude-trap.exe in its place.
-No need to close the app, just start a new Code session.
+    powershell -ExecutionPolicy Bypass -File install.ps1
+    powershell -ExecutionPolicy Bypass -File test.ps1
 
-The app downloads new Claude Code versions now and then. To re-patch them automatically (per-user logon task, no admin):
+Then start a new Code session. No need to close the app. The installer
 
-    powershell -ExecutionPolicy Bypass -File install-autopatch.ps1
+- builds `claude-trap.exe` and puts it in `C:\Program Files\claude-trap`,
+- adds a registry entry for each Claude Code version the app has downloaded, under
+  `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\claude.exe`,
+- registers the scheduled task `claude-trap`, which adds entries for new versions and removes those of deleted ones.
+  It runs as SYSTEM, because only administrators can write there. It accepts only files in the app's `claude-code`
+  folders with a valid Anthropic signature. Log: `C:\Program Files\claude-trap\ifeo.log`.
+
+If you don't want a SYSTEM task, use `install.ps1 -NoTask` and run it again after every Claude Code update.
 
 Undo:
 
-    powershell -ExecutionPolicy Bypass -File install-autopatch.ps1 -Remove
-    powershell -ExecutionPolicy Bypass -File patch-claude-app.ps1 -Restore
+    powershell -ExecutionPolicy Bypass -File install.ps1 -Uninstall
 
 ### Terminal
 
-Get the native binary:
+Run `build.cmd`, get the native binary:
 
     npm pack @anthropic-ai/claude-code-win32-x64
     tar -xf anthropic-ai-claude-code-win32-x64-*.tgz
@@ -99,10 +111,11 @@ open an issue with that line.
 - Only the instructions listed above are emulated. Anything else crashes Claude Code (nothing gets damaged).
 - The PCMPxSTRx emulation is the most complicated part. Works for me, but a bug there would show up as weird text handling.
 - Runs Claude Code under a debugger, so you can't attach another one. Killing the launcher kills Claude Code too.
-- Antivirus might not like a program that writes to another process's memory.
+- Antivirus might not like a program that writes to another process's memory, or the Image File Execution Options entries
+  (malware uses them too).
 - Startup is still a few seconds slower than on a modern CPU.
-- Right after an app update, the first session can still show the SSE4.2 error if it starts before autopatch catches
-  the new version. Open a new session.
+- A new version works once the task has checked its signature, up to about 20 seconds after the download on my machine.
+  The app usually downloads it well before using it. If you still get the SSE4.2 error, open a new session.
 
 Related: anthropics/claude-code#85571, anthropics/claude-code#105074
 
@@ -112,11 +125,17 @@ Uruchamia najnowszy Claude Code (terminal i zakladka Code -> Local w aplikacji C
 np. Core 2 / Penryn. Wymaga Windows 10/11 x64 i Git for Windows. W aplikacji trzeba raz otworzyc zakladke Code
 (nawet z bledem), zeby pobrala Claude Code.
 
-    build.cmd
-    powershell -ExecutionPolicy Bypass -File patch-claude-app.ps1
-    powershell -ExecutionPolicy Bypass -File install-autopatch.ps1
+    powershell -ExecutionPolicy Bypass -File install.ps1
+    powershell -ExecutionPolicy Bypass -File test.ps1
 
-Wycofanie: `install-autopatch.ps1 -Remove`, potem `patch-claude-app.ps1 -Restore`. Nieoficjalne, na wlasne ryzyko.
+Instalator raz poprosi o uprawnienia administratora. Buduje launcher w `C:\Program Files\claude-trap`, dodaje wpisy
+w rejestrze (HKLM, Image File Execution Options) i zadanie `claude-trap`, ktore samo obsluguje nowe wersje Claude Code.
+Plikow aplikacji nie zmienia. Antywirus moze zglosic te wpisy.
+
+Od Claude Code 2.1.336 stara wersja launchera nie dziala, a aplikacja przywraca podmieniony `claude.exe`. Jesli uzywales
+starych skryptow, pobierz repo ponownie i uruchom `install.ps1`. W samym terminalu wystarczy ponowne `build.cmd`.
+
+Wycofanie: `install.ps1 -Uninstall`. Nieoficjalne, na wlasne ryzyko.
 
 ## License
 
